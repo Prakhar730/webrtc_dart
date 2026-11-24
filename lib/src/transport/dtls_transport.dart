@@ -554,10 +554,10 @@ class RtcDtlsTransport {
     }
     _setState(RtcDtlsState.closed);
 
+    await dtls?.close();
+
     await _dtlsStateSubscription?.cancel();
     _dtlsStateSubscription = null;
-
-    await dtls?.close();
     await _dtlsAdapter.close();
     await iceTransport.stop();
 

@@ -1065,16 +1065,8 @@ class IceConnectionImpl implements IceConnection {
     if (successPair != null) {
       _log.fine(
           '[ICE$labelStr] Check succeeded: ${successPair.localCandidate.host}:${successPair.localCandidate.port} -> ${successPair.remoteCandidate.host}:${successPair.remoteCandidate.port}');
-
-      // Transition to connected
-      if (_state == IceState.checking) {
-        _setState(IceState.connected);
-      }
-
-      // Nominate the successful pair
-      _nominated = successPair;
-      _setState(IceState.completed);
-    } else {
+      _nominatePair(successPair, 'performConnectivityChecks');
+    } else if (_nominated == null) {
       // No successful pairs found
       _setState(IceState.failed);
     }
@@ -1127,6 +1119,12 @@ class IceConnectionImpl implements IceConnection {
     // This would be DTLS data in a real WebRTC connection
     _log.fine(
         '[ICE] Delivering ${data.length} bytes of non-STUN data (firstByte=0x${firstByte.toRadixString(16).padLeft(2, '0')}) to application');
+    if (firstByte >= 20 && firstByte <= 22) {
+      final epoch = data.length >= 5 ? ((data[3] << 8) | data[4]) : -1;
+      _log.info(
+          '[ICE] RX DTLS ctrl: ${data.length}B ct=$firstByte epoch=$epoch '
+          'from ${address.address}:$port -> localSock ${receivingSocket.address.address}:${receivingSocket.port}');
+    }
     _dataController.add(data);
   }
 
@@ -1185,8 +1183,9 @@ class IceConnectionImpl implements IceConnection {
     // Extract USERNAME to see which credentials Ring expects
     final usernameAttr = request.getAttribute(StunAttributeType.username);
     final usernameStr = usernameAttr is String ? usernameAttr : null;
-    _log.fine(
-        '[ICE] Incoming STUN request from ${address.address}:$port - '
+    _log.info(
+        '[ICE] Incoming STUN request on ${receivingSocket?.address.address}:${receivingSocket?.port} '
+        'from ${address.address}:$port - '
         'USE_CANDIDATE=$hasUseCandidate, ICE_CONTROLLING=$hasIceControlling, '
         'ICE_CONTROLLED=$hasIceControlled, tid=${request.transactionIdHex}, '
         'USERNAME=$usernameStr');
@@ -1236,7 +1235,11 @@ class IceConnectionImpl implements IceConnection {
     // When receiving a STUN request, handle it as a triggered check regardless
     // of ICE role. This ensures both sides see the pair as succeeded.
     // Note: werift always calls checkIncoming regardless of role
-    _handleTriggeredCheck(address.address, port);
+    _handleTriggeredCheck(
+      address.address,
+      port,
+      receivingSocket: receivingSocket,
+    );
 
     // CRITICAL: Send response from the SAME socket that received the request.
     // This is required for NAT traversal - the response must come from the same
@@ -1435,82 +1438,101 @@ class IceConnectionImpl implements IceConnection {
     _earlyChecksDone = true;
   }
 
+  bool _matchesReceivingSocket(
+      RTCIceCandidate localCandidate, RawDatagramSocket? socket) {
+    if (socket == null) return true;
+    final candSocket = _sockets[localCandidate.foundation];
+    return identical(candSocket, socket) ||
+        (candSocket != null &&
+            candSocket.address == socket.address &&
+            candSocket.port == socket.port);
+  }
+
+  void _nominatePair(CandidatePair pair, String source) {
+    final labelStr = debugLabel.isNotEmpty ? ':$debugLabel' : '';
+    final sock = _sockets[pair.localCandidate.foundation];
+    final sockDesc =
+        sock == null ? 'none/relay' : '${sock.address.address}:${sock.port}';
+
+    if (_nominated != null) {
+      _log.info(
+          '[ICE$labelStr] Nomination skipped ($source): '
+          'candidate=${pair.localCandidate.type} ${pair.localCandidate.host}:${pair.localCandidate.port} '
+          '(sock=$sockDesc) -> ${pair.remoteCandidate.type} ${pair.remoteCandidate.host}:${pair.remoteCandidate.port}; '
+          'keeping existing ${_nominated!.localCandidate.host}:${_nominated!.localCandidate.port} -> '
+          '${_nominated!.remoteCandidate.host}:${_nominated!.remoteCandidate.port}');
+      return;
+    }
+
+    _nominated = pair;
+    _log.info(
+        '[ICE$labelStr] NOMINATED via $source: '
+        'local=${pair.localCandidate.type} ${pair.localCandidate.host}:${pair.localCandidate.port} '
+        '(sock=$sockDesc, found=${pair.localCandidate.foundation}) -> '
+        'remote=${pair.remoteCandidate.type} ${pair.remoteCandidate.host}:${pair.remoteCandidate.port}');
+    if (_state == IceState.checking) {
+      _setState(IceState.connected);
+    }
+    _setState(IceState.completed);
+  }
+
   /// Handle a triggered check - when controlled agent receives a check from controlling
   /// This allows the controlled agent to succeed connectivity based on the controlling agent's check
-  void _handleTriggeredCheck(String remoteHost, int remotePort) {
-    // Find the candidate pair matching this remote address
+  void _handleTriggeredCheck(
+    String remoteHost,
+    int remotePort, {
+    RawDatagramSocket? receivingSocket,
+  }) {
     for (final pair in _checkList) {
       if (pair.remoteCandidate.host == remoteHost &&
-          pair.remoteCandidate.port == remotePort) {
-        // Mark this pair as succeeded (we received a valid check and responded)
+          pair.remoteCandidate.port == remotePort &&
+          _matchesReceivingSocket(pair.localCandidate, receivingSocket)) {
         if (pair.state != CandidatePairState.succeeded) {
-          _log.fine(' Triggered check succeeded for $remoteHost:$remotePort');
+          _log.fine(
+              '[ICE] Triggered check succeeded on '
+              '${receivingSocket?.address.address}:${receivingSocket?.port} '
+              '<-> $remoteHost:$remotePort');
           pair.updateState(CandidatePairState.succeeded);
-
-          // First successful pair transitions to connected
-          if (_state == IceState.checking) {
-            _setState(IceState.connected);
-          }
-
-          // Nominate this pair
-          if (_nominated == null) {
-            _nominated = pair;
-            _setState(IceState.completed);
-          }
+          _nominatePair(pair, 'triggeredCheck');
         }
         return;
       }
     }
 
-    // No matching pair found - create peer reflexive candidate (RFC 5245 Section 7.2.1.3)
-    // This handles the case where remote candidate was added with mDNS hostname (.local)
-    // but binding request arrives from actual IP address
-    _log.fine(
-        '[ICE] Creating peer reflexive candidate for $remoteHost:$remotePort');
+    _log.info(
+        '[ICE] Creating prflx candidate for $remoteHost:$remotePort '
+        '(received on ${receivingSocket?.address.address}:${receivingSocket?.port})');
 
-    // Create peer reflexive remote candidate
     final prflxCandidate = RTCIceCandidate(
       foundation: 'prflx${_remoteCandidates.length}',
       component: 1,
-      transport: 'UDP',
-      priority: 2130706431, // High priority for prflx
+      transport: 'udp',
+      priority: 2130706431,
       host: remoteHost,
       port: remotePort,
       type: 'prflx',
     );
-
-    // Add to remote candidates
     _remoteCandidates.add(prflxCandidate);
 
-    // Create pairs with all local candidates
     for (final localCandidate in _localCandidates) {
-      final pairId =
-          '${localCandidate.foundation}-${prflxCandidate.foundation}';
+      if (!_matchesReceivingSocket(localCandidate, receivingSocket)) {
+        continue;
+      }
       final pair = CandidatePair(
-        id: pairId,
+        id: '${localCandidate.foundation}-${prflxCandidate.foundation}',
         localCandidate: localCandidate,
         remoteCandidate: prflxCandidate,
         iceControlling: iceControlling,
       );
       _checkList.add(pair);
-
-      // Mark this new pair as succeeded immediately
-      _log.fine(
-          '[ICE] Triggered check succeeded for prflx $remoteHost:$remotePort');
       pair.updateState(CandidatePairState.succeeded);
-
-      // First successful pair transitions to connected
-      if (_state == IceState.checking) {
-        _setState(IceState.connected);
-      }
-
-      // Nominate this pair if none nominated yet
-      if (_nominated == null) {
-        _nominated = pair;
-        _setState(IceState.completed);
-      }
-      return; // Only need one pair
+      _nominatePair(pair, 'triggeredCheck-prflx');
+      return;
     }
+
+    _log.warning(
+        '[ICE] Triggered check from $remoteHost:$remotePort matched no local '
+        'candidate for socket ${receivingSocket?.address.address}:${receivingSocket?.port}');
   }
 
   /// Check if data looks like a STUN message
@@ -1985,17 +2007,7 @@ class IceConnectionImpl implements IceConnection {
             pair.updateState(CandidatePairState.succeeded);
             _log.fine(
                 '$labelStr Trickle check SUCCESS: $localAddr -> $remoteAddr');
-
-            // First successful pair transitions to connected
-            if (_state == IceState.checking) {
-              _setState(IceState.connected);
-            }
-
-            // Nominate this pair if not already nominated
-            if (_nominated == null) {
-              _nominated = pair;
-              _setState(IceState.completed);
-            }
+            _nominatePair(pair, 'checkNewPairs');
           } else {
             pair.updateState(CandidatePairState.failed);
           }
@@ -2032,8 +2044,18 @@ class IceConnectionImpl implements IceConnection {
       }
 
       final remoteAddr = InternetAddress(remoteCandidate.host);
+      final isDtlsCtrl = data.isNotEmpty && data[0] >= 20 && data[0] <= 22;
+      if (isDtlsCtrl) {
+        final epoch = data.length >= 5 ? ((data[3] << 8) | data[4]) : -1;
+        _log.info(
+            '[ICE] TX DTLS ctrl: ${data.length}B ct=${data[0]} epoch=$epoch '
+            'from localSock ${socket.address.address}:${socket.port} '
+            '-> ${remoteCandidate.host}:${remoteCandidate.port}');
+      }
       if (!_trySendDatagram(socket, data, remoteAddr, remoteCandidate.port)) {
-        _log.fine('[ICE] Data send failed for ${localCandidate.host}');
+        _log.warning(
+            '[ICE] Data send failed from ${socket.address.address}:${socket.port} '
+            '-> ${remoteCandidate.host}:${remoteCandidate.port}');
         return;
       }
     }
