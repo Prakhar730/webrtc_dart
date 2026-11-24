@@ -116,6 +116,13 @@ class IceOptions {
   /// Default: 1500ms
   final Duration stunTimeout;
 
+  /// Case-insensitive prefixes of interface names or IP addresses to skip.
+  final List<String> excludeHostPrefixes;
+
+  /// Gather STUN srflx candidates using local host sockets, then drop host
+  /// candidates so ICE must pair and transmit via srflx only (for testing).
+  final bool srflxOnly;
+
   const IceOptions({
     this.stunServer,
     this.turnServer,
@@ -130,6 +137,8 @@ class IceOptions {
     this.relayOnly = false,
     this.icePacingInterval = const Duration(milliseconds: 5),
     this.stunTimeout = const Duration(milliseconds: 1500),
+    this.excludeHostPrefixes = const [],
+    this.srflxOnly = false,
   });
 }
 
@@ -430,6 +439,7 @@ class IceConnectionImpl implements IceConnection {
         useIpv4: options.useIpv4,
         useIpv6: options.useIpv6,
         useLinkLocalAddress: false,
+        excludePrefixes: options.excludeHostPrefixes,
       );
 
       // In relay-only mode, skip host and STUN candidates
@@ -480,26 +490,31 @@ class IceConnectionImpl implements IceConnection {
               );
 
               _localCandidates.add(candidate);
-              _candidateController.add(candidate);
               _sockets[foundation] = socket;
 
               // Set up socket listener for incoming data
               _setupSocketListener(socket);
 
-              // Create pairs with any already-received remote candidates
-              for (final remote in _remoteCandidates) {
-                if (candidate.canPairWith(remote)) {
-                  final pair = CandidatePair(
-                    id: '${candidate.foundation}-${remote.foundation}',
-                    localCandidate: candidate,
-                    remoteCandidate: remote,
-                    iceControlling: _iceControlling,
-                  );
-                  _checkList.add(pair);
+              final srflxOnly = options.srflxOnly ||
+                  Platform.environment['RTC_SRFLX_ONLY'] == '1';
+              if (!srflxOnly) {
+                _candidateController.add(candidate);
+
+                // Create pairs with any already-received remote candidates
+                for (final remote in _remoteCandidates) {
+                  if (candidate.canPairWith(remote)) {
+                    final pair = CandidatePair(
+                      id: '${candidate.foundation}-${remote.foundation}',
+                      localCandidate: candidate,
+                      remoteCandidate: remote,
+                      iceControlling: _iceControlling,
+                    );
+                    _checkList.add(pair);
+                  }
                 }
+                // Sort pairs by priority
+                _checkList.sort((a, b) => b.priority.compareTo(a.priority));
               }
-              // Sort pairs by priority
-              _checkList.sort((a, b) => b.priority.compareTo(a.priority));
             } catch (e) {
               // Failed to bind to this address, skip it
               continue;
@@ -517,6 +532,13 @@ class IceConnectionImpl implements IceConnection {
           _log.fine(
               '[ICE] Gathering reflexive candidates from STUN server: ${options.stunServer}');
           await _gatherReflexiveCandidates();
+          final srflxOnly = options.srflxOnly ||
+              Platform.environment['RTC_SRFLX_ONLY'] == '1';
+          if (srflxOnly) {
+            _localCandidates.removeWhere((c) => c.type == 'host');
+            _log.info(
+                '[ICE] srflxOnly: dropped host candidates, keeping ${_localCandidates.length} srflx');
+          }
           _log.fine(
               '[ICE] Finished STUN gathering, local candidates: ${_localCandidates.length}');
         } else {

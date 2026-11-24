@@ -1,5 +1,9 @@
 import 'dart:io';
 
+import 'package:webrtc_dart/src/common/logging.dart';
+
+final _utilLog = WebRtcLogging.ice;
+
 /// Check if an address is a link-local address
 /// Link-local addresses:
 /// - IPv4: 169.254.0.0/16
@@ -19,10 +23,17 @@ Future<List<String>> getHostAddresses({
   bool useIpv4 = true,
   bool useIpv6 = true,
   bool useLinkLocalAddress = false,
+  List<String> excludePrefixes = const [],
 }) async {
   // Networks to avoid (from Chromium's WebRTC implementation)
   const costlyNetworks = ['ipsec', 'tun', 'utun', 'tap'];
   const banNetworks = ['vmnet', 'veth', 'docker', 'vbox'];
+
+  final envRaw = Platform.environment['RTC_EXCLUDE_HOST'] ?? '';
+  final allExcludes = <String>[
+    ...excludePrefixes,
+    ...envRaw.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty),
+  ].map((s) => s.toLowerCase()).toList();
 
   final addresses = <String>[];
 
@@ -35,14 +46,21 @@ Future<List<String>> getHostAddresses({
 
     for (final interface in interfaces) {
       // Skip costly and banned networks
+      final lowerName = interface.name.toLowerCase();
       var skip = false;
       for (final network in [...costlyNetworks, ...banNetworks]) {
-        if (interface.name.startsWith(network)) {
+        if (lowerName.startsWith(network)) {
           skip = true;
           break;
         }
       }
-      if (skip) continue;
+      if (!skip && allExcludes.any((p) => lowerName.startsWith(p))) {
+        skip = true;
+      }
+      if (skip) {
+        _utilLog.info('[ICE] Skipping interface "${interface.name}"');
+        continue;
+      }
 
       for (final addr in interface.addresses) {
         // Skip loopback addresses
@@ -55,6 +73,15 @@ Future<List<String>> getHostAddresses({
         // Check link-local
         if (!useLinkLocalAddress && isLinkLocalAddress(addr)) continue;
 
+        final lowerAddr = addr.address.toLowerCase();
+        if (allExcludes.any((p) => lowerAddr.startsWith(p))) {
+          _utilLog.info(
+              '[ICE] Skipping address ${addr.address} on "${interface.name}"');
+          continue;
+        }
+
+        _utilLog.info(
+            '[ICE] Keeping host address ${addr.address} on "${interface.name}"');
         addresses.add(addr.address);
       }
     }

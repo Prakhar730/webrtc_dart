@@ -110,6 +110,16 @@ class RtcConfiguration {
   /// Default: 30 seconds
   final Duration dtlsHandshakeTimeout;
 
+  /// Whether to gather IPv6 host candidates.
+  final bool useIpv6;
+
+  /// Case-insensitive prefixes of interface names or IP addresses to skip.
+  final List<String> excludeHostPrefixes;
+
+  /// Gather STUN srflx candidates using local host sockets, then drop host
+  /// candidates so ICE must pair and transmit via srflx only (for testing).
+  final bool srflxOnly;
+
   const RtcConfiguration({
     this.iceServers = _defaultIceServers,
     this.iceTransportPolicy = IceTransportPolicy.all,
@@ -119,6 +129,9 @@ class RtcConfiguration {
     this.icePacingInterval = const Duration(milliseconds: 5),
     this.stunTimeout = const Duration(milliseconds: 1500),
     this.dtlsHandshakeTimeout = const Duration(seconds: 30),
+    this.useIpv6 = true,
+    this.excludeHostPrefixes = const [],
+    this.srflxOnly = false,
   });
 }
 
@@ -453,6 +466,9 @@ class RTCPeerConnection {
       relayOnly: config.iceTransportPolicy == IceTransportPolicy.relay,
       icePacingInterval: config.icePacingInterval,
       stunTimeout: config.stunTimeout,
+      useIpv6: config.useIpv6,
+      excludeHostPrefixes: config.excludeHostPrefixes,
+      srflxOnly: config.srflxOnly,
     );
   }
 
